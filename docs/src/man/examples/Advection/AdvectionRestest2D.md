@@ -5,18 +5,25 @@ advection schemes. The numerical setup is identical to that used in the
 [2D advection example](./Advection2D.md).
 
 To evaluate the accuracy and resolution dependence of each advection
-scheme, the script calculates the following diagnostic quantities:
+scheme, the script calculates the following diagnostic quantities after
+one full revolution (see the [2D advection example](./Advection2D.md)
+for their definitions):
 
-- the relative deviation of the final maximum temperature from its
-  initial value,
-- the final maximum temperature, and
-- the final spatial mean temperature.
+- the relative L2 error with respect to the exact solution, $\varepsilon_2$,
+- the normalized maximum of the anomaly, $A_{\max}$ (ideally 1),
+- the normalized minimum of the anomaly, $A_{\min}$ (ideally 0), and
+- the relative change of the spatially integrated anomaly, $\varepsilon_M$.
 
-The first diagnostic measures the magnitude of the change in the maximum
-temperature during advection. A decrease generally reflects numerical
-diffusion, whereas an increase may indicate numerical overshooting or
-interpolation errors. With increasing grid resolution, the diagnostic
-quantities should approach their corresponding reference values.
+A decrease of $A_{\max}$ reflects numerical diffusion, whereas
+$A_{\max} > 1$ and $A_{\min} < 0$ indicate over- and undershoots due to
+dispersion or interpolation errors. $\varepsilon_2$ and $\varepsilon_M$
+are evaluated over the entire domain, whereas $A_{\max}$ and $A_{\min}$
+are evaluated within a circular region of radius $2 r_a$ around the
+exact final position of the anomaly, where $r_a$ is the equivalent radius
+of the initial anomaly. This separates the amplitude of the anomaly from
+artifacts near the edge of the rotating region, where the prescribed
+velocity field drops discontinuously to zero. With increasing grid
+resolution, the diagnostic quantities should approach their exact values.
 
 --- 
 
@@ -27,7 +34,7 @@ using Plots, Interpolations, Statistics
 using GeoModBox.AdvectionEquation.TwoD
 using GeoModBox.InitialCondition, GeoModBox.Tracers.TwoD
 using Base.Threads
-using Printf, TimerOutputs, LaTeXStrings, Measures
+using Printf, TimerOutputs, LaTeXStrings, Measures, Random
 ```
 
 The following section defines the maximum resolution and the advection schemes to be tested. The maximum resolution is given by: 
@@ -41,6 +48,7 @@ $n_{x,0}=20$ is the resolution increment. The vertical resolution is set
 equal to the horizontal resolution, $n_y=n_x$. 
 
 ```Julia
+to      =   TimerOutput()
 @printf("Running on %d thread(s)\n", nthreads())
 
 nrnxny      =   6
@@ -60,15 +68,16 @@ The variable `save_fig` controls the plotting and file output:
 Generating all animations is computationally expensive and is therefore
 not recommended for large resolution tests.
 
-Next, initialize the statistical parameters used for the resolution analysis. 
+Next, initialize the arrays for the diagnostic quantities of each scheme and resolution. 
 
 ```Julia
 # Statistical Parameter ============================================== #
 St      = (
-    Δ           =   zeros(size(Scheme,1),nrnxny),    
-    nxny        =   zeros(size(Scheme,1),nrnxny),
-    Tmax        =   zeros(size(Scheme,1),nrnxny),
-    Tmean       =   zeros(size(Scheme,1),nrnxny),    
+    nxny        =   zeros(ns,nrnxny),
+    ε2          =   zeros(ns,nrnxny),   # relative L2 error
+    Amax        =   zeros(ns,nrnxny),   # peak preservation
+    Amin        =   zeros(ns,nrnxny),   # undershoot
+    εM          =   zeros(ns,nrnxny),   # conservation error
 )
 p3 = plot(layout=(2,2),
         dpi = 300, size=(1200,900))
@@ -191,7 +200,7 @@ To enable visualization, the output path and filename for the animation are defi
         )
 ```
 
-Now, one can calculate the initial conditions. Here, the built-in functions for the initial temperature and velocity conditions, `IniTemperature!()` and `IniVelocity!()`, respectively, are used. For more information please refer to the [documentation](../../Ini.md). Following the velocity initialization, one can calculate the velocity on the centroids. 
+Now, one can calculate the initial conditions. Here, the built-in functions for the initial temperature and velocity conditions, `IniTemperature!()` and `IniVelocity!()`, respectively, are used. For more information please refer to the [documentation](../../Ini.md). After the temperature initialization, the reference quantities for the diagnostics and the circular region used for $A_{\max}$ and $A_{\min}$ are calculated for the current resolution. Following the velocity initialization, one can calculate the velocity on the centroids. 
 
 ```Julia
         # Initial Condition ========================================== #
@@ -203,7 +212,16 @@ Now, one can calculate the initial conditions. Here, the built-in functions for 
         end
         D.Tmax[1]   =   maximum(D.T_ex)
         D.Tmin[1]   =   minimum(D.T_ex)
-        # D.Tmean[1]  =   (D.Tmax[1]+D.Tmin[1])/2
+        T0          =   copy(D.T_ex[2:end-1,2:end-1])
+        Tb          =   minimum(T0);   ΔTa = maximum(T0) - Tb
+        Iano0       =   sum(T0 .- Tb) * Δ.x * Δ.y
+        # Anomaly centre and equivalent radius from the initial field ---
+        wA          =   T0 .- Tb
+        xa          =   sum(x.c2d .* wA) / sum(wA)
+        ya          =   sum(y.c2d .* wA) / sum(wA)
+        ra          =   sqrt(count(wA .> 0.5*ΔTa) * Δ.x * Δ.y / π)
+        rdiag       =   2.0 * ra                       # radius of diagnostic region
+        mask        =   @. (x.c2d - xa)^2 + (y.c2d - ya)^2 <= rdiag^2
         # Velocity ---
         IniVelocity!(Ini.V,D,BC,NV,Δ,M,x,y)            # [ m/s ]
         # Get the velocity on the centroids ---
@@ -218,7 +236,7 @@ Now, one can calculate the initial conditions. Here, the built-in functions for 
         # ------------------------------------------------------------ #
 ```
 
-Now, one needs to define the time parameter. Here, the maximum time is set such that the anomaly completes one full revolution. 
+Now, one needs to define the time parameters. The maximum time corresponds exactly to one full revolution, and the Courant time step is slightly reduced such that an integer number of time steps exactly reaches it. 
 
 ```Julia
         # Time ======================================================= #
@@ -227,14 +245,16 @@ Now, one needs to define the time parameter. Here, the maximum time is set such 
             Δfac    =   1.0,    # Courant time factor, i.e. dtfac*dt_courant
             Δ       =   [0.0],
         )
-        T.tmax[1]   =   π*((M.xmax-M.xmin)-2*Δ.x)/maximum(D.vc)   # t = U/v [ s ]
+        ω           =   1.0 / ((M.ymax - M.ymin) * 100.0*60.0*60.0*24.0*365.25)  # [1/s]
+        T.tmax[1]   =   2π / ω
         T.Δ[1]      =   T.Δfac * minimum((Δ.x,Δ.y)) / 
-                    (sqrt(maximum(abs.(D.vx))^2 + maximum(abs.(D.vy))^2))
-        nt          =   ceil(Int,T.tmax[1]/T.Δ[1])
+                        (sqrt(maximum(abs.(D.vx))^2 + maximum(abs.(D.vy))^2))   # CFL
+        nt          =   ceil(Int, T.tmax[1] / T.Δ[1])
+        T.Δ[1]      =   T.tmax[1] / nt            # nt*Δt = one period
         # ------------------------------------------------------------ #
 ```
 
-If tracer are used one needs to initialize them in the following. For more information please refer to the [documentation](../../Ini.md).
+If tracers are used, one needs to initialize them in the following. The random number generator is seeded to make the randomly perturbed tracer positions reproducible. For more information please refer to the [documentation](../../Ini.md).
 
 ```Julia
         # Tracer Advection =========================================== #
@@ -257,6 +277,7 @@ If tracer are used one needs to initialize them in the following. For more infor
                 wte_th  =   [similar(D.wte) for _ = 1:nthreads()],  # per thread
                 wtv_th  =   [similar(D.wtv) for _ = 1:nthreads()],  # per thread
             )
+            Random.seed!(42)
             Ma      =   IniTracer2D(Aparam,nmx,nmy,Δ,M,NC,noise,0,0)
             # RK4 weights ---
             rkw     =   1.0/6.0*[1.0 2.0 2.0 1.0]   # for averaging
@@ -274,7 +295,6 @@ If tracer are used one needs to initialize them in the following. For more infor
 ```
 
 Let's visualize the initial condition first. 
-
 
 ```Julia
         # Visualize initial condition -------------------------------- #
@@ -327,11 +347,11 @@ Let's visualize the initial condition first.
 
 **Figure 1. Initial condition.** Initial rigid-body rotation setup with a circular temperature anomaly. The temperature is normalized by its initial maximum value, such that the maximum temperature equals one. 
 
-Now, one can start the time loop and the advection. 
+Now, one can start the time loop and the advection. The loop performs exactly `nt` time steps, i.e., one full revolution. Plots are only generated if they are displayed or saved (`save_fig ≥ 0`). 
 
 ```Julia
         # Time Loop ================================================== #
-        for i = 2:nt
+        for i = 1:nt
             if FD.Method.Adv == "upwind"
                 upwindc2D!(D.T,D.T_ex,D.vxc,D.vyc,NC,T.Δ[1],Δ.x,Δ.y)
             elseif FD.Method.Adv == "slf"
@@ -352,7 +372,7 @@ Now, one can start the time loop and the advection.
                 D.T     .=  D.T_ex[2:end-1,2:end-1]
             end
             # Plot Solution ---
-            if mod(i,10) == 0 || i == nt
+            if save_fig >= 0 && (mod(i,10) == 0 || i == nt)
                 if FD.Method.Adv == "markers"
                     p = heatmap(x.c,y.c,(D.T./D.Tmax)',color=:thermal, 
                             aspect_ratio=:equal,xlims=(M.xmin, M.xmax), 
@@ -403,7 +423,7 @@ Now, one can start the time loop and the advection.
         end # End Time loop   
 ```
 
-If requested, a GIF animation is generated in the following. 
+If requested, a GIF animation is generated in the following. Afterwards, the diagnostic quantities are calculated for the current scheme and resolution. For the summary figure, the final temperature field of each scheme is plotted for a resolution of 100 × 100 cells (`l == 5`). 
 
 ```Julia
         # Save Animation ============================================= #
@@ -415,10 +435,14 @@ If requested, a GIF animation is generated in the following.
             display(plot(p))
         end
         # Statistical Values for Each Scheme and Resolution ---
-        St.Δ[m,l]       =   abs((maximum(filter(!isnan,D.T))-D.Tmax[1])/D.Tmax[1])*100
+        Tf              =   D.T
         St.nxny[m,l]    =   1/NC.x/NC.y
-        St.Tmax[m,l]    =   maximum(filter(!isnan,D.T))
-        St.Tmean[m,l]   =   mean(abs.(filter(!isnan,D.T)))
+        St.ε2[m,l]      =   sqrt(sum((Tf .- T0).^2)) / sqrt(sum((T0 .- Tb).^2))
+        St.Amax[m,l]    =   (maximum(Tf[mask]) - Tb) / ΔTa
+        St.Amin[m,l]    =   (minimum(Tf[mask]) - Tb) / ΔTa
+        St.εM[m,l]      =   (sum(Tf .- Tb) * Δ.x * Δ.y - Iano0) / Iano0
+        @printf("%-8s nx = %4d  ε2 = %.3e  Amax = %.4f  Amin = %.4f  εM = %.3e\n",
+                Scheme[m], NC.x, St.ε2[m,l], St.Amax[m,l], St.Amin[m,l], St.εM[m,l])
         # ------------------------------------------------------------ #
         # Generate final summarizing plot ------------------------------ #
         if l == 5
@@ -468,7 +492,7 @@ If requested, a GIF animation is generated in the following.
 end # End method loop
 ```
 
-Finally, the diagnostic quantities are visualized and stored . 
+Finally, the diagnostic quantities are visualized and stored. Runs with $\varepsilon_2 \geq 10$ are classified as unstable; they are shown as crosses (not to scale) in panel a) and omitted in the remaining panels. 
 
 ```Julia
 if save_fig == 1 || save_fig == -1
@@ -478,34 +502,43 @@ if save_fig == 1 || save_fig == -1
 elseif save_fig == 0
     display(p3)
 end
-q   =   plot(0,0,layout=(1,3))
-for m=1:ns    
-    plot!(q,St.nxny[m,:],St.Δ[m,:],
-                marker=:circle,markersize=3,label=Scheme[m],
-                xaxis=:log,yaxis=:log,
-                xlims=(minimum(St.nxny), maximum(St.nxny)), 
-                ylims=(1e-15, 1e4), 
-                xlabel= L"\frac{1}{nx \cdot ny}",
-                ylabel = L"\varepsilon_{T_{\max}}\ [\%]",
-                layout=(1,3),
-                subplot=1)
-    plot!(q,St.nxny[m,:],St.Tmax[m,:],
-                marker=:circle,markersize=3,label="",
-                xaxis=:log,yaxis=:log,
-                xlims=(minimum(St.nxny), maximum(St.nxny)), 
-                ylims=(1e2, 1e5),
-                xlabel= L"\frac{1}{nx \cdot ny}",
-                ylabel= L"T_{max}",
-                subplot=2)
-    plot!(q,St.nxny[m,:],St.Tmean[m,:],
-                marker=:circle,markersize=3,label="",
-                xaxis=:log,yaxis=:log,
-                xlims=(minimum(St.nxny), maximum(St.nxny)), 
-                ylims=(1e2, 1e4), 
-                xlabel= L"\frac{1}{nx \cdot ny}",
-                ylabel= L"⟨\ T\ ⟩",
-                subplot=3)
+xl      =   (0.8*minimum(St.nxny), 1.25*maximum(St.nxny))
+ytop    =   3.0                                         # upper limit panel a
+q   =   plot(layout=(2,2), size=(1200,900), dpi=300,
+             left_margin=5mm, bottom_margin=5mm)
+for m = 1:ns
+    st  =   St.ε2[m,:] .< 10.0              # stable runs
+    us  =   .!st                            # unstable runs
+    c   =   palette(:default)[m]
+    # a) relative L2 error ---
+    plot!(q, St.nxny[m,st], St.ε2[m,st], marker=:circle, color=c,
+          label=Scheme[m], legend=:bottomright,
+          xaxis=:log, yaxis=:log, xlims=xl, ylims=(0.1, ytop),
+          xlabel=L"1/(nx \cdot ny)",
+          ylabel=L"\varepsilon_2", title="a) relative L2 error", subplot=1)
+    if any(us)
+        scatter!(q, St.nxny[m,us], fill(0.85*ytop, count(us)), marker=:xcross,
+                 markersize=7, markerstrokewidth=2, color=c, label="", subplot=1)
+        annotate!(q, St.nxny[m,us][1]*1.15, 0.85*ytop,
+                  text("unstable (ε₂ ≈ $(round(Int, St.ε2[m,us][1])))", 8, :left, c),
+                  subplot=1)
+    end
+    # b) peak preservation ---
+    plot!(q, St.nxny[m,st], St.Amax[m,st], marker=:circle, color=c, label="",
+          xaxis=:log, xlims=xl, ylims=(0.0, 1.6), xlabel=L"1/(nx \cdot ny)",
+          ylabel=L"A_{\max}", title="b) peak preservation", subplot=2)
+    # c) undershoot ---
+    plot!(q, St.nxny[m,st], St.Amin[m,st], marker=:circle, color=c, label="",
+          xaxis=:log, xlims=xl, ylims=(-0.5, 0.2), xlabel=L"1/(nx \cdot ny)",
+          ylabel=L"A_{\min}", title="c) undershoot", subplot=3)
+    # d) conservation error ---
+    plot!(q, St.nxny[m,st], abs.(St.εM[m,st]) .+ eps(), marker=:circle,
+          color=c, label="",
+          xaxis=:log, yaxis=:log, xlims=xl, xlabel=L"1/(nx \cdot ny)",
+          ylabel=L"|\varepsilon_M|", title="d) conservation error", subplot=4)
 end
+hline!(q, [1.0], ls=:dash, color=:black, label="", xlims=xl, subplot=2)
+hline!(q, [0.0], ls=:dash, color=:black, label="", xlims=xl, subplot=3)
 # --------------------------------------------------------------------- #
 # Save Final Figure =================================================== #
 if save_fig == 1 || save_fig == -1
@@ -523,4 +556,12 @@ end
 
 ![AdvRes2D_3](../../../assets/examples/Advection/2D_advection_circle_RigidBody_ResTest.png)
 
-**Figure 3. Advection Resolution Test.** Relative deviation of the maximum temperature, final maximum temperature, and spatial mean temperature for the four advection schemes as functions of grid resolution.
+**Figure 3. Advection Resolution Test.** Resolution test for the rigid-body rotation of a circular anomaly after one full revolution. a) Relative L2 error $\varepsilon_2$ over the entire domain; b) normalized maximum $A_{\max}$ and c) normalized minimum $A_{\min}$ of the anomaly, evaluated within a circular region of twice the anomaly radius around its exact final position (dashed lines: exact values); d) absolute relative change of the spatially integrated anomaly $|\varepsilon_M|$. The cross in a) marks the staggered leapfrog run at 120 × 120 ($\varepsilon_2 \approx 645$, not to scale), which becomes unstable due to the spurious divergence of the discretized velocity field at the edge of the rotating region (see below) and is omitted in b)–d). The slow convergence of $\varepsilon_2$ for all schemes reflects the discontinuous initial condition.
+
+**Discussion**
+
+With increasing resolution, the errors of the upwind, semi-Lagrangian, and tracer methods decrease. The upwind scheme remains strongly diffusive at all resolutions: $A_{\max}$ increases only slowly from 0.04 (20 × 20) to 0.32 (120 × 120), while the loss of the integrated anomaly converges approximately at first order. The semi-Lagrangian scheme shows an overshoot of about 12 % that is largely independent of resolution, which is typical for cubic interpolation at sharp gradients, whereas its conservation error decreases to about 10⁻⁶. The tracer method preserves the amplitude exactly from 40 × 40 onward and yields the smallest error at all resolutions. For all schemes, $\varepsilon_2$ converges slowly (approximately $\mathcal{O}(\Delta x^{1/2})$ for the semi-Lagrangian and tracer methods), as expected for a discontinuous initial condition, for which the theoretical convergence orders of the schemes are not reached.
+
+For the tracer method, $\varepsilon_M$ does not reflect a transport error, since the tracer temperatures remain unchanged during pure advection, but the error of reconstructing the grid field from the irregularly distributed tracers, which does not decrease systematically with resolution at a fixed number of tracers per cell. The near-perfect conservation of the semi-Lagrangian scheme is a property of this rigid-body test, in which interpolation errors of alternating sign largely cancel; the method is not conservative in general.
+
+The prescribed rigid-body velocity field drops discontinuously to zero at the edge of the rotating region ($r = R$). Because the velocity components are truncated independently at their staggered grid positions, the discrete velocity field is not divergence-free in a narrow ring at $r \approx R$, and the magnitude of this spurious divergence increases with grid resolution. Dissipative schemes (upwind, semi-Lagrangian) damp the resulting perturbations, and the tracer method is unaffected because it only follows particle trajectories. The non-dissipative staggered leapfrog scheme, however, amplifies them: oscillations grow at the edge of the rotating region independently of the time step, dominate the global error measures for resolutions ≥ 100 × 100, and lead to instability at 120 × 120. This illustrates that non-dissipative schemes are particularly sensitive to inconsistencies in the velocity field.

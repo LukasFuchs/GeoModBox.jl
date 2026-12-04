@@ -15,14 +15,14 @@
 #   'RigidBody' - Rigid-body rotation
 #   'ShearCell' - Analytical shear-cell velocity field
 # -------------------------------------------------------------------- #
-# Vers. 1.0 - 26.11.2024 - Julia
+# Vers. 1.1 - 04.12.2026 - Julia
 # ==================================================================== #
 # using Statistics
 using Plots, Interpolations
 using GeoModBox.AdvectionEquation.TwoD, GeoModBox.Tracers.TwoD
 using GeoModBox.InitialCondition
 using Base.Threads
-using Printf, TimerOutputs, LaTeXStrings, Measures
+using Printf, TimerOutputs, LaTeXStrings, Measures, Random
 
 function Advection_2D()
 to      =   TimerOutput()
@@ -135,6 +135,17 @@ if FD.Method.Adv==:slf
 end
 D.Tmax[1]   =   maximum(D.T_ex)
 D.Tmin[1]   =   minimum(D.T_ex)
+T0          =   copy(D.T_ex[2:end-1,2:end-1])
+Tb          =   minimum(T0)
+ΔTa         =   maximum(T0) - Tb
+M0          =   sum(T0 .- Tb) * Δ.x * Δ.y
+# Anomaly centre and equivalent radius from the initial field ---
+wA          =   T0 .- Tb
+xa          =   sum(x.c2d .* wA) / sum(wA)
+ya          =   sum(y.c2d .* wA) / sum(wA)
+ra          =   sqrt(count(wA .> 0.5*ΔTa) * Δ.x * Δ.y / π)
+rdiag       =   2.0 * ra                       # radius of diagnostic region
+mask        =   @. (x.c2d - xa)^2 + (y.c2d - ya)^2 <= rdiag^2
 # D.Tmean[1]  =   (D.Tmax[1]+D.Tmin[1])/2
 # Velocity ---
 IniVelocity!(Ini.V,D,BC,NV,Δ,M,x,y)            # [ m/s ]
@@ -154,10 +165,12 @@ T   =   (
     Δfac    =   1.0,    # Courant time factor, i.e. dtfac*dt_courant
     Δ       =   [0.0],
 )
-T.tmax[1]   =   π*((M.xmax-M.xmin)-2*Δ.x)/maximum(D.vc)   # t = U/v [ s ]
+ω           =   1.0 / ((M.ymax - M.ymin) * 100.0*60.0*60.0*24.0*365.25)  # [1/s]
+T.tmax[1]   =   2π / ω
 T.Δ[1]      =   T.Δfac * minimum((Δ.x,Δ.y)) / 
-            (sqrt(maximum(abs.(D.vx))^2 + maximum(abs.(D.vy))^2))
-nt          =   ceil(Int,T.tmax[1]/T.Δ[1])
+                (sqrt(maximum(abs.(D.vx))^2 + maximum(abs.(D.vy))^2))   # CFL
+nt          =   ceil(Int, T.tmax[1] / T.Δ[1])
+T.Δ[1]      =   T.tmax[1] / nt            # nt*Δt = one period
 # -------------------------------------------------------------------- #
 # Tracer Advection =================================================== #
 if FD.Method.Adv==:markers 
@@ -179,6 +192,7 @@ if FD.Method.Adv==:markers
         wte_th  =   [similar(D.wte) for _ = 1:nthreads()],  # per thread
         wtv_th  =   [similar(D.wtv) for _ = 1:nthreads()],  # per thread
     )
+    Random.seed!(42)
     Ma      =   IniTracer2D(Aparam,nmx,nmy,Δ,M,NC,noise,0,0)
     # RK4 weights ---
     rkw     =   1.0/6.0*[1.0 2.0 2.0 1.0]   # for averaging
@@ -238,7 +252,7 @@ elseif save_fig == 0
 end
 # -------------------------------------------------------------------- #
 # Time Loop ========================================================== #
-for i=2:nt
+for i=1:nt
     @printf("Time step: #%04d\n ",i)
 
     # Advection ===
@@ -316,6 +330,14 @@ for i=2:nt
     end
 end # End Time Loop
 # -------------------------------------------------------------------- #
+# --- diagnostics after one rotation -----------------------------------
+Tf   = D.T
+ε2   = sqrt(sum((Tf .- T0).^2)) / sqrt(sum((T0 .- Tb).^2))
+Amax = (maximum(Tf[mask]) - Tb) / ΔTa      # local: anomaly only
+Amin = (minimum(Tf[mask]) - Tb) / ΔTa
+εM   = (sum(Tf .- Tb) * Δ.x * Δ.y - M0) / M0
+@printf("%-8s ε2 = %.3e  Amax = %.4f  Amin = %.4f  εM = %.3e\n",
+        FD.Method.Adv, ε2, Amax, Amin, εM)
 # Save Animation ===================================================== #
 if save_fig == 1
     # Write the frames to a GIF file

@@ -4,10 +4,10 @@ This example evaluates the accuracy of the advection solvers implemented for two
 
 - upwind 
 - staggered leapfrog
-- semi-lagrangian 
+- semi-Lagrangian 
 - tracers
 
-The first three solvers can advect any property defined at the cell centroids, including the corresponding extended field containing ghost nodes. For this purpose, the staggered velocity components are interpolated to the cell centroids. Tracers are used to advect temperature. Changes in the grid-based temperature field are transferred to the tracers by calculating the temperature increment between the current and previous grid fields. This increment is interpolated to the tracers and added to their temperatures. The increment is then interpolated from the grid to the markers and added to the marker temperatures. The temperature at the centroids is subsequently computed using an arithmetic averaging scheme. For more implementation details please see the [documentation](../../theory/AdvectMain.md).
+The first three solvers can advect any property defined at the cell centroids, including the corresponding extended field containing ghost nodes. For this purpose, the staggered velocity components are interpolated to the cell centroids. Tracers are used to advect temperature. Changes in the grid-based temperature field are transferred to the tracers by calculating the temperature increment between the current and previous grid fields. This increment is interpolated from the grid to the tracers and added to their temperatures. The temperature at the centroids is subsequently computed from the tracers using an arithmetic averaging scheme. For more implementation details please see the [documentation](../../theory/AdvectMain.md).
 
 The initial temperature condition can be defined using one of the following anomalies: 
 
@@ -24,7 +24,7 @@ Two different velocity fields can be used as initial conditions:
 
 The shear-cell velocity field is primarily intended for testing advection schemes, but it may also be used as an analytical initial condition for thermal-convection problems.
 
-In this example, rigid body rotation is the preferred initial velocity condition. Rigid body rotation provides a useful benchmark for testing advection scheme accuracy, as it applies pure rotation, displacing the anomaly without deformation. After one complete revolution, the shape and amplitude of the anomaly should ideally match the initial condition. Any deviation from the initial condition indicates either numerical diffusion (as in the upwind method) or interpolation error, particularly for sharp gradients. 
+In this example, rigid body rotation is the preferred initial velocity condition. Rigid body rotation provides a useful benchmark for testing advection scheme accuracy, as it applies pure rotation, displacing the anomaly without deformation. After one complete revolution, the shape and amplitude of the anomaly should ideally match the initial condition, i.e., the exact solution after one revolution is the initial condition itself. Any deviation from the initial condition indicates numerical diffusion (e.g., upwind), dispersive oscillations (e.g., staggered leapfrog), or interpolation errors, particularly at sharp gradients. 
 
 ![Adv1D_1](../../../assets/examples/Advection/Advection_SetUp.png)
 
@@ -32,7 +32,7 @@ In this example, rigid body rotation is the preferred initial velocity condition
 
 **Initial Velocity Condition**
 
-The velocity is assumed to be constant and calculated on the staggered grid. For advection, the velocity on the cendroids is used, except for the tracers. The analytical velocity for the here given velocity fields is given as
+The velocity is assumed to be constant and calculated on the staggered grid. For advection, the velocity on the centroids is used, except for the tracers. The analytical velocity for the here given velocity fields is given as
 
 **Rigid Body Rotation**
 
@@ -40,6 +40,10 @@ $\begin{equation}\begin{split}
 v_x & = \frac{y_c-\frac{H}{2}}{H}, \\
 v_y & = -\frac{x_c-\frac{L}{2}}{H},
 \end{split}\end{equation}$
+
+where the velocity is set to zero outside a circular region of radius $R = \frac{1}{2}\min(L,H) - \max(\Delta x, \Delta y)$ and scaled to a maximum velocity of the order of 1 cm/a. The corresponding angular velocity is $\omega = 1/(H\,t_{sc})$ with $t_{sc} = 100 \cdot 3600 \cdot 24 \cdot 365.25$ s, so that one full revolution takes $t_{rot} = 2\pi/\omega$.
+
+>**Note:** Because the velocity drops discontinuously to zero at $r = R$ and the two velocity components are truncated independently at their staggered grid positions, the discrete velocity field is not exactly divergence-free in a narrow ring at $r \approx R$. This has consequences for non-dissipative advection schemes (see [resolution test](./AdvectionRestest2D.md)).
 
 and
 
@@ -50,6 +54,30 @@ v_x & = -\text{sin}\left(\pi \frac{x_v}{L}\right)*\text{cos}\left(\pi \frac{y_c}
 v_y & = \text{cos}\left(\pi \frac{x_c}{L}\right)*\text{sin}\left(\pi \frac{y_v}{H}\right).
 \end{split}\end{equation}$
 
+**Accuracy Diagnostics**
+
+To quantify the accuracy of each scheme, the following diagnostics are calculated after one full revolution, where $T_0$ is the initial (and exact final) temperature field, $T_f$ the final numerical temperature field, $T_b$ the background temperature, and $\Delta T_a$ the anomaly amplitude: 
+
+- the relative L2 error with respect to the exact solution,
+
+$\begin{equation}
+\varepsilon_2 = \frac{\lVert T_f - T_0 \rVert_2}{\lVert T_0 - T_b \rVert_2},
+\end{equation}$
+
+- the normalized maximum and minimum of the anomaly (ideally 1 and 0), which measure numerical diffusion (loss of amplitude) and over- and undershoots (dispersion, interpolation),
+
+$\begin{equation}
+A_{\max} = \frac{\max(T_f) - T_b}{\Delta T_a}, \qquad A_{\min} = \frac{\min(T_f) - T_b}{\Delta T_a},
+\end{equation}$
+
+- the relative change of the spatially integrated anomaly as a measure of conservation,
+
+$\begin{equation}
+\varepsilon_M = \frac{\int (T_f - T_b)\,dA - \int (T_0 - T_b)\,dA}{\int (T_0 - T_b)\,dA}.
+\end{equation}$
+
+$\varepsilon_2$ and $\varepsilon_M$ are evaluated over the entire domain and therefore include all numerical errors. $A_{\max}$ and $A_{\min}$ are evaluated only within a circular region of radius $2 r_a$ around the initial anomaly centre, where $r_a$ is the equivalent radius of the initial anomaly. Because the exact solution after one full revolution equals the initial condition, this region contains the complete advected anomaly while excluding artifacts near the edge of the rotating region ($r \approx R$), where the prescribed velocity field drops discontinuously to zero. In particular, dispersive oscillations of the staggered leapfrog scheme grow there and would otherwise dominate the global extrema.
+
 ---
 
 First one needs to load the required packages: 
@@ -59,12 +87,13 @@ using Plots, Interpolations
 using GeoModBox.AdvectionEquation.TwoD, GeoModBox.Tracers.TwoD
 using GeoModBox.InitialCondition
 using Base.Threads
-using Printf, TimerOutputs, LaTeXStrings, Measures
+using Printf, TimerOutputs, LaTeXStrings, Measures, Random
 ```
 
 In the following one can define the advection scheme as well as the initial conditions. Additionally, several plotting parameters are defined in the very beginning as well. 
 
 ```Julia
+to      =   TimerOutput()
 @printf("Running on %d thread(s)\n", nthreads())
 
 save_fig    =   1
@@ -102,11 +131,11 @@ M   =   (
     ymax    =   1.0,
 )
 # -------------------------------------------------------------------- #
- ``` 
+``` 
 
 In the following the numerical grid and its coordinates are defined. 
 
- ```Julia
+```Julia
 BC  =   ()  # dummy
 # Numerical Constants ================================================ #
 NC  =   (
@@ -150,7 +179,7 @@ y   =   merge(y,y1)
 # -------------------------------------------------------------------- #
 ```
 
-To visualize the result, the path and filename for the GIF animation are defined. Additional, the memory for the required data fields is initialized. 
+To visualize the result, the path and filename for the GIF animation are defined. Additionally, the memory for the required data fields is initialized. 
 
 ```Julia
 # Animationsettings ================================================== #
@@ -175,12 +204,13 @@ D       =   (
     wtv     =   zeros(Float64,(NV...)),
     Tmax    =   [0.0],
     Tmin    =   [0.0],
-    Tmean   =   [0.0],
 )
 # -------------------------------------------------------------------- #
 ```
 
-Now, one can calculate the initial conditions. Here, the built-in functions for the initial temperature and velocity conditions, `IniTemperature!()` and `IniVelocity!()`, respectively, are used. For more informaion please refer to the [documentation](../../Ini.md). Following the velocity initialization, one can calculate the velocity on the centroids. 
+Now, one can calculate the initial conditions. Here, the built-in functions for the initial temperature and velocity conditions, `IniTemperature!()` and `IniVelocity!()`, respectively, are used. For more information please refer to the [documentation](../../Ini.md). `IniTemperature!()` also initializes `D.Told_ex`, which is required for the incremental tracer temperature update. 
+
+After the temperature initialization, the reference quantities for the accuracy diagnostics are stored: the initial field $T_0$, the background temperature $T_b$, the anomaly amplitude $\Delta T_a$, and the integrated initial anomaly. The centre and equivalent radius of the anomaly are calculated from the initial field, which defines the circular region (`mask`) used to evaluate $A_{\max}$ and $A_{\min}$. Following the velocity initialization, one can calculate the velocity on the centroids. 
 
 ```Julia
 # Initial Conditions ================================================= #
@@ -191,7 +221,17 @@ if FD.Method.Adv==:slf
 end
 D.Tmax[1]   =   maximum(D.T_ex)
 D.Tmin[1]   =   minimum(D.T_ex)
-D.Tmean[1]  =   (D.Tmax[1]+D.Tmin[1])/2
+T0          =   copy(D.T_ex[2:end-1,2:end-1])
+Tb          =   minimum(T0)
+ΔTa         =   maximum(T0) - Tb
+M0          =   sum(T0 .- Tb) * Δ.x * Δ.y
+# Anomaly centre and equivalent radius from the initial field ---
+wA          =   T0 .- Tb
+xa          =   sum(x.c2d .* wA) / sum(wA)
+ya          =   sum(y.c2d .* wA) / sum(wA)
+ra          =   sqrt(count(wA .> 0.5*ΔTa) * Δ.x * Δ.y / π)
+rdiag       =   2.0 * ra                       # radius of diagnostic region
+mask        =   @. (x.c2d - xa)^2 + (y.c2d - ya)^2 <= rdiag^2
 # Velocity ---
 IniVelocity!(Ini.V,D,BC,NV,Δ,M,x,y)            # [ m/s ]
 # Get the velocity on the centroids ---
@@ -205,7 +245,7 @@ end
 # -------------------------------------------------------------------- #
 ```
 
-Now, one needs to define the time parameter. Here, the maximum simulation time is chosen such that the anomaly completes one full revolution. 
+Now, one needs to define the time parameters. The maximum simulation time corresponds exactly to one full revolution, $t_{rot} = 2\pi/\omega$. The time step is first calculated from the Courant criterion and then slightly reduced such that an integer number of time steps exactly reaches $t_{rot}$. This ensures that the final numerical field can be compared directly with the initial condition. 
 
 ```Julia
 # Time =============================================================== #
@@ -214,14 +254,16 @@ T   =   (
     Δfac    =   1.0,    # Courant time factor, i.e. dtfac*dt_courant
     Δ       =   [0.0],
 )
-T.tmax[1]   =   π*((M.xmax-M.xmin)-2*Δ.x)/maximum(D.vc)   # t = U/v [ s ]
+ω           =   1.0 / ((M.ymax - M.ymin) * 100.0*60.0*60.0*24.0*365.25)  # [1/s]
+T.tmax[1]   =   2π / ω                                  # one full rotation
 T.Δ[1]      =   T.Δfac * minimum((Δ.x,Δ.y)) / 
-            (sqrt(maximum(abs.(D.vx))^2 + maximum(abs.(D.vy))^2))
-nt          =   ceil(Int,T.tmax[1]/T.Δ[1])
+                (sqrt(maximum(abs.(D.vx))^2 + maximum(abs.(D.vy))^2))   # CFL
+nt          =   ceil(Int, T.tmax[1] / T.Δ[1])
+T.Δ[1]      =   T.tmax[1] / nt                          # nt*Δt = one period
 # -------------------------------------------------------------------- #
 ```
 
-If tracer are used one needs to initialize them in the following. For more information please refer to the [documentation](../../Ini.md).
+If tracers are used, one needs to initialize them in the following. The tracers are randomly perturbed within each cell (`noise = 1`); the random number generator is seeded to make the results reproducible. For more information please refer to the [documentation](../../Ini.md).
 
 ```Julia
 # Tracer Advection =================================================== #
@@ -243,6 +285,7 @@ if FD.Method.Adv==:markers
         wte_th  =   [similar(D.wte) for _ = 1:nthreads()],  # per thread
         wtv_th  =   [similar(D.wtv) for _ = 1:nthreads()],  # per thread
     )
+    Random.seed!(42)
     Ma      =   IniTracer2D(Aparam,nmx,nmy,Δ,M,NC,noise,0,0)
     # RK4 weights ---
     rkw     =   1.0/6.0*[1.0 2.0 2.0 1.0]   # for averaging
@@ -265,7 +308,7 @@ Let's visualize the initial condition first.
 if FD.Method.Adv==:markers
     p = heatmap(x.c,y.c,(D.T./D.Tmax)',color=:thermal, 
             aspect_ratio=:equal,xlims=(M.xmin, M.xmax), 
-            ylims=(M.ymin, M.ymax),clims=(0.5, 1.0),
+            ylims=(M.ymin, M.ymax),clims=(D.Tmin[1] / D.Tmax[1], 1.0),
                     colorbar=true, size = (1200,600), dpi = 300,
                                         title= latexstring("\\mathrm{", string(FD.Method.Adv), "}"),
                     layout=(1,2),subplot=1)
@@ -311,11 +354,11 @@ end
 
 **Figure 2. Initial condition.** Initial rigid-body rotation setup with a circular temperature anomaly. The temperature is normalized by its initial maximum value, such that the maximum anomaly temperature equals one. 
 
-Now, one can start the time loop and the advection. 
+Now, one can start the time loop and the advection. The loop performs exactly `nt` time steps, i.e., one full revolution. 
 
 ```Julia
 # Time Loop ========================================================== #
-for i=2:nt
+for i=1:nt
     @printf("Time step: #%04d\n ",i)
 
     # Advection ===
@@ -347,7 +390,7 @@ for i=2:nt
         if FD.Method.Adv==:markers
             p = heatmap(x.c,y.c,(D.T./D.Tmax)',color=:thermal, 
                     aspect_ratio=:equal,xlims=(M.xmin, M.xmax), 
-                    ylims=(M.ymin, M.ymax),clims=(0.5, 1.0),
+                    ylims=(M.ymin, M.ymax),clims=(D.Tmin[1] / D.Tmax[1], 1.0),
                             colorbar=true, size = (1200,600), dpi = 300,
                                                 title= latexstring("\\mathrm{", string(FD.Method.Adv), "}"),
                             layout=(1,2),subplot=1)
@@ -370,7 +413,7 @@ for i=2:nt
                             title= latexstring("\\mathrm{", string(FD.Method.Adv), "}"),
                             xlims=(M.xmin, M.xmax), 
                             ylims=(M.ymin, M.ymax), 
-                            clims=(0.5, 1.0),
+                            clims=(D.Tmin[1] / D.Tmax[1], 1.0),
                             size = (900,900), dpi = 300,
                             guidefontsize = 20, tickfontsize = 20,
                             right_margin = 10mm,
@@ -395,6 +438,19 @@ end # End Time Loop
 # -------------------------------------------------------------------- #
 ```
 
+After one full revolution, the accuracy diagnostics are calculated and printed. 
+
+```Julia
+# --- diagnostics after one rotation -----------------------------------
+Tf   = D.T
+ε2   = sqrt(sum((Tf .- T0).^2)) / sqrt(sum((T0 .- Tb).^2))
+Amax = (maximum(Tf[mask]) - Tb) / ΔTa      # local: anomaly only
+Amin = (minimum(Tf[mask]) - Tb) / ΔTa
+εM   = (sum(Tf .- Tb) * Δ.x * Δ.y - M0) / M0
+@printf("%-8s ε2 = %.3e  Amax = %.4f  Amin = %.4f  εM = %.3e\n",
+        FD.Method.Adv, ε2, Amax, Amin, εM)
+```
+
 In the end, the GIF animation is generated. 
 
 ```Julia
@@ -416,3 +472,16 @@ end
 ![Adv1D_4](../../../assets/examples/Advection/2D_advection_circle_RigidBody_markers_100_100_nth_1.gif)
 
 **Figure 4. Rigid Body Rotation using Tracers.** Left: Temperature field interpolated from tracers onto the centroids. Right: Tracer density per cell. The simulation was performed using a single CPU thread. 
+
+**Results**
+
+For a resolution of 100 × 100 cells, the accuracy diagnostics after one full revolution are: 
+
+| Scheme | $\varepsilon_2$ | $A_{\max}$ | $A_{\min}$ | $\varepsilon_M$ |
+|---|---|---|---|---|
+| upwind | 0.807 | 0.280 | 0.074 | −3.1 × 10⁻² |
+| staggered leapfrog | 1.053 | 1.444 | −0.318 | 1.9 × 10⁻¹ |
+| semi-Lagrangian | 0.282 | 1.125 | −0.102 | 7.2 × 10⁻⁷ |
+| tracers | 0.155 | 1.000 | 0.000 | −2.9 × 10⁻⁵ |
+
+The upwind scheme strongly reduces the amplitude of the anomaly due to numerical diffusion. The staggered leapfrog scheme avoids this loss of amplitude, but produces dispersive over- and undershoots of the anomaly and oscillations that grow near the edge of the rotating region, resulting in the largest overall error and a substantial change of the integrated anomaly. The semi-Lagrangian scheme nearly conserves the integrated anomaly in this test, but cubic interpolation introduces over- and undershoots of about 10 %. The tracer method yields the smallest error and preserves the amplitude; its remaining error results from smoothing of the sharp anomaly boundary during the tracer-to-grid interpolation. The dependence of these diagnostics on the grid resolution is analysed in the [resolution test](./AdvectionRestest2D.md).
